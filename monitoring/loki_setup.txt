@@ -1,0 +1,376 @@
+===============================================================================
+GRAFANA LOKI - LOG AGGREGATION SETUP
+===============================================================================
+
+Date: November 11, 2025
+Project: DevOps Intern Final Project
+
+===============================================================================
+1. LOKI SETUP & CONFIGURATION
+===============================================================================
+
+### Option A: Docker Compose Setup (Recommended)
+
+Create a docker-compose.yml file for complete Loki stack:
+
+```yaml
+version: '3.8'
+
+services:
+  loki:
+    image: grafana/loki:latest
+    ports:
+      - "3100:3100"
+    volumes:
+      - ./loki-config.yml:/etc/loki/local-config.yaml
+      - loki-storage:/loki
+    command: -config.file=/etc/loki/local-config.yaml
+
+  promtail:
+    image: grafana/promtail:latest
+    volumes:
+      - /var/log:/var/log
+      - /var/lib/docker/containers:/var/lib/docker/containers:ro
+      - ./promtail-config.yml:/etc/promtail/config.yml
+    command: -config.file=/etc/promtail/config.yml
+
+  grafana:
+    image: grafana/grafana:latest
+    ports:
+      - "3000:3000"
+    environment:
+      - GF_SECURITY_ADMIN_PASSWORD=admin
+      - GF_SECURITY_ADMIN_USER=admin
+    volumes:
+      - grafana-storage:/var/lib/grafana
+
+volumes:
+  loki-storage:
+  grafana-storage:
+```
+
+### Start Loki Stack
+```bash
+docker-compose up -d
+```
+
+===============================================================================
+2. LOKI CONFIGURATION
+===============================================================================
+
+### Minimal Loki Configuration (loki-config.yml):
+
+```yaml
+auth_enabled: false
+
+ingester:
+  chunk_idle_period: 3m
+  max_chunk_age: 1h
+  max_streams_per_user: 10000
+
+limits_config:
+  enforce_metric_name: false
+  reject_old_samples: true
+  reject_old_samples_max_age: 168h
+
+schema_config:
+  configs:
+  - from: 2020-10-24
+    store: boltdb-shipper
+    object_store: filesystem
+    schema:
+      version: v11
+      index:
+        prefix: index_
+        period: 24h
+
+storage_config:
+  boltdb_shipper:
+    active_index_directory: /loki/index
+    shared_store: filesystem
+  filesystem:
+    directory: /loki/chunks
+
+server:
+  http_listen_port: 3100
+  log_level: info
+```
+
+===============================================================================
+3. PROMTAIL CONFIGURATION
+===============================================================================
+
+### Log Forwarding Configuration (promtail-config.yml):
+
+```yaml
+server:
+  http_listen_port: 9080
+  grpc_listen_port: 0
+
+positions:
+  filename: /tmp/positions.yaml
+
+scrape_configs:
+  # Docker logs
+  - job_name: docker
+    static_configs:
+      - targets:
+          - localhost
+        labels:
+          job: docker
+          __path__: /var/log/docker/*.log
+
+  # System logs
+  - job_name: syslog
+    static_configs:
+      - targets:
+          - localhost
+        labels:
+          job: syslog
+          __path__: /var/log/syslog
+
+  # Application logs
+  - job_name: devops-hello
+    static_configs:
+      - targets:
+          - localhost
+        labels:
+          job: devops-hello
+          app: hello
+
+clients:
+  - url: http://loki:3100/loki/api/v1/push
+```
+
+===============================================================================
+4. VIEWING LOGS IN LOKI
+===============================================================================
+
+### Query Logs via HTTP API
+
+#### Get recent logs:
+```bash
+curl -G -s "http://localhost:3100/loki/api/v1/query_range" \
+  --data-urlencode 'query={job="devops-hello"}' \
+  --data-urlencode 'start=<unix_timestamp_start>' \
+  --data-urlencode 'end=<unix_timestamp_end>' | jq .
+```
+
+#### Stream logs in real-time:
+```bash
+curl -G -s "http://localhost:3100/loki/api/v1/tail" \
+  --data-urlencode 'query={job="devops-hello"}'
+```
+
+#### Filter by specific labels:
+```bash
+curl -G -s "http://localhost:3100/loki/api/v1/query_range" \
+  --data-urlencode 'query={job="devops-hello", app="hello"}' \
+  --data-urlencode 'start=<unix_timestamp>' \
+  --data-urlencode 'end=<unix_timestamp>'
+```
+
+### Using LogQL Queries
+
+#### Basic queries:
+```
+# All logs from devops-hello
+{job="devops-hello"}
+
+# Logs containing "Hello"
+{job="devops-hello"} |= "Hello"
+
+# Logs with error level
+{job="devops-hello"} | json | level="ERROR"
+
+# Count logs
+{job="devops-hello"} | stats count()
+```
+
+===============================================================================
+5. GRAFANA DASHBOARD ACCESS
+===============================================================================
+
+Once Grafana is running:
+
+1. Open browser: http://localhost:3000
+2. Login: admin / admin
+3. Add Loki as Data Source:
+   - Configuration → Data Sources → Add data source
+   - URL: http://loki:3100
+   - Save & Test
+4. Create Dashboard:
+   - + → Dashboard → Add panel
+   - Query: {job="devops-hello"}
+   - Set visualization and refresh rate
+5. View logs in real-time with graphs and metrics
+
+===============================================================================
+6. NOMAD + LOKI INTEGRATION
+===============================================================================
+
+To forward Nomad job logs to Loki, update the Nomad job file:
+
+```hcl
+task "hello-docker" {
+  driver = "docker"
+  
+  config {
+    image = "devops-hello:latest"
+    
+    # Forward logs to Loki
+    logging {
+      type = "loki"
+      config {
+        loki-address = "http://loki:3100"
+        loki-external-labels = "job=devops-hello,environment=dev"
+      }
+    }
+  }
+}
+```
+
+Command to deploy:
+```bash
+nomad job run nomad/hello.nomad
+```
+
+View logs in Loki:
+```bash
+curl "http://localhost:3100/loki/api/v1/query_range" \
+  --data-urlencode 'query={job="devops-hello"}'
+```
+
+===============================================================================
+7. MONITORING & ALERTS
+===============================================================================
+
+### Health Checks
+
+Check Loki health:
+```bash
+curl http://localhost:3100/ready
+curl http://localhost:3100/metrics
+```
+
+### Setting Up Alerts (Grafana)
+
+1. Create alert rule in Grafana
+2. Set condition: {job="devops-hello"} | stats count() > 0
+3. Configure notification channel (Slack, email, etc.)
+4. Test alert by triggering application
+
+### Prometheus Metrics
+
+Access Loki metrics:
+```bash
+curl http://localhost:3100/metrics | grep loki
+```
+
+===============================================================================
+8. TROUBLESHOOTING
+===============================================================================
+
+### Issue: Loki not receiving logs
+
+1. Check Promtail is running:
+   ```bash
+   docker logs promtail
+   ```
+
+2. Verify Loki is accessible:
+   ```bash
+   curl http://localhost:3100/
+   ```
+
+3. Check network connectivity:
+   ```bash
+   docker network ls
+   ```
+
+4. Review Promtail configuration paths
+
+### Issue: High memory usage
+
+1. Reduce retention: Update loki-config.yml
+2. Set limits in limits_config
+3. Reduce scrape frequency in promtail-config.yml
+
+### Issue: Missing logs
+
+1. Verify paths in promtail-config.yml exist
+2. Check file permissions
+3. Review Promtail job_name and labels
+
+===============================================================================
+9. USEFUL COMMANDS
+===============================================================================
+
+# Start Loki stack
+docker-compose up -d
+
+# View Loki logs
+docker logs loki
+
+# View Promtail logs
+docker logs promtail
+
+# Test Loki endpoint
+curl http://localhost:3100/
+
+# Stop everything
+docker-compose down
+
+# Clean volumes
+docker-compose down -v
+
+# Check disk usage
+du -sh /loki/
+
+# List available jobs
+curl http://localhost:3100/api/prom/label/job/values
+
+===============================================================================
+10. LOG EXAMPLES
+===============================================================================
+
+Example log entry from devops-hello application:
+{
+  "ts": "2025-11-11T12:30:45.123456Z",
+  "level": "INFO",
+  "job": "devops-hello",
+  "app": "hello",
+  "message": "Hello, DevOps!",
+  "container": "devops-hello-container",
+  "stream": "stdout"
+}
+
+Viewing in Grafana Loki UI:
+- Query: {job="devops-hello"}
+- Panel Type: Logs
+- Show: Last hour / Last 24 hours
+- Filter: By labels or text search
+
+===============================================================================
+11. CLEANUP
+===============================================================================
+
+To stop and remove all services:
+```bash
+docker-compose down
+docker volume prune -f
+docker system prune -a
+```
+
+To reset Loki data:
+```bash
+docker-compose down -v
+rm -rf /loki/*
+docker-compose up -d
+```
+
+===============================================================================
+END OF LOKI SETUP DOCUMENTATION
+===============================================================================
+
+For more information, visit: https://grafana.com/docs/loki/latest/

@@ -1,0 +1,12 @@
+# Python dependencies (if needed)
+# Currently, the hello.py script has no external dependencies
+# But keeping this file for reference and future use
+
+# For MLFlow tracking
+mlflow>=2.0.0
+
+# For Docker integration (optional)
+docker>=5.0.0
+
+# For additional utilities (optional)
+requests>=2.28.0
